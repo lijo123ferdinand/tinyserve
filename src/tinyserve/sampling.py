@@ -14,6 +14,7 @@ whether it was preempted and recomputed - a property the tests check.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -33,16 +34,21 @@ class SamplingParams:
     def __post_init__(self) -> None:
         if self.max_tokens < 1:
             raise ValueError("max_tokens must be >= 1")
-        if self.temperature < 0:
-            raise ValueError("temperature must be >= 0")
+        if not 0 <= self.temperature < math.inf:          # also rejects NaN
+            raise ValueError("temperature must be finite and >= 0")
         if self.top_k < 0:
             raise ValueError("top_k must be >= 0")
         if not 0 < self.top_p <= 1:
             raise ValueError("top_p must be in (0, 1]")
-        if self.repetition_penalty <= 0:
-            raise ValueError("repetition_penalty must be > 0")
+        if not 0 < self.repetition_penalty < math.inf:
+            raise ValueError("repetition_penalty must be finite and > 0")
         if self.n < 1:
             raise ValueError("n must be >= 1")
+        # These two would otherwise fail later, inside the engine loop.
+        if self.seed is not None and not (isinstance(self.seed, int) and self.seed >= 0):
+            raise ValueError("seed must be a non-negative integer")
+        if not all(isinstance(s, str) and s for s in self.stop):
+            raise ValueError("stop must contain non-empty strings")
 
     @property
     def greedy(self) -> bool:

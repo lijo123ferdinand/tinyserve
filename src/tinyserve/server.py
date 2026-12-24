@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import json
 import queue
+import select
+import socket
 import threading
 import time
 import uuid
@@ -129,8 +131,19 @@ def make_handler(loop: EngineLoop, model_name: str):
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
+            if self.close_connection:
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(data)
+
+        def _client_gone(self) -> bool:
+            # A closed peer makes the socket readable with nothing to read.
+            if not select.select([self.connection], [], [], 0)[0]:
+                return False
+            try:
+                return not self.connection.recv(1, socket.MSG_PEEK)
+            except OSError:
+                return True
 
         def _error(self, code: int, msg: str) -> None:
             self._json(code, {"error": {"message": msg, "type": "invalid_request_error"}})
@@ -146,6 +159,8 @@ def make_handler(loop: EngineLoop, model_name: str):
 
         def do_POST(self):
             if self.path != "/v1/completions":
+                # the body stays unread, so this connection cannot be reused
+                self.close_connection = True
                 return self._error(404, f"no route {self.path}")
             try:
                 n = int(self.headers.get("Content-Length", 0))
@@ -158,7 +173,8 @@ def make_handler(loop: EngineLoop, model_name: str):
                 if not isinstance(prompt, str):
                     raise ValueError("prompt must be a string")
                 params = _params_from_body(body)
-            except (KeyError, ValueError, TypeError, json.JSONDecodeError) as e:
+            except (KeyError, ValueError, TypeError, OverflowError) as e:
+                self.close_connection = True      # the body may be partly unread
                 return self._error(400, f"bad request: {e}")
             rid, q = loop.submit(prompt, params)
             created = int(time.time())
@@ -175,7 +191,19 @@ def make_handler(loop: EngineLoop, model_name: str):
             texts = [""] * n
             reasons = [None] * n
             completion_tokens = 0
-            while (item := q.get()) is not _DONE:
+            while True:
+                # Nothing is written until the end, so a disconnect has to be
+                # looked for; otherwise we would generate for nobody.
+                if self._client_gone():
+                    loop.abort(rid)
+                    self.close_connection = True
+                    return
+                try:
+                    item = q.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                if item is _DONE:
+                    break
                 if isinstance(item, Exception):
                     return self._error(400, str(item))
                 texts[item.index] += item.new_text

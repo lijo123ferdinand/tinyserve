@@ -31,9 +31,10 @@ mechanism is real and tested:
 | Copy-on-write fork (`n > 1` parallel sampling) | `paged.py`, `engine.py` | only the partial last block is copied; sample 0 == the `n=1` run |
 | Prefix caching (chained SHA-256 block hashes, LRU eviction) | `paged.py` | hits skip prefill; outputs unchanged |
 | Continuous batching + token budget + preemption (recompute) | `scheduler.py` | batched == single; preempted runs give identical (even sampled) outputs; no leaked blocks |
+| Chunked prefill (optional): long prompts split under the token budget | `scheduler.py` | outputs == unchunked, also with prefix cache, preemption, `n > 1`, seeded sampling; no step exceeds the budget |
 | Sampling: greedy, temperature, top-k, top-p, repetition penalty, seeded | `sampling.py` | supports and distributions are right |
 | Speculative decoding with the rejection-sampling acceptance rule | `speculative.py` | empirical output law == target law; greedy spec == greedy target |
-| OpenAI `/v1/completions` with SSE streaming (stdlib `http.server`) | `server.py` | stream == blocking result; concurrent clients batched |
+| OpenAI `/v1/completions` with SSE streaming (stdlib `http.server`) | `server.py` | stream == blocking result; concurrent clients batched; bad input gets a 400; a non-streaming disconnect aborts the request |
 | The training code for the bundled models (hand-written backward) | `train.py` | gradients == finite differences |
 
 The bundled models are a 0.76M-parameter, 4-layer char-level transformer (the *target*) and a
@@ -52,9 +53,9 @@ pytest -q
 
 ```
 $ pytest -q
-........................................................................ [ 93%]
-.....                                                                    [100%]
-77 passed in 2.66s
+........................................................................ [ 72%]
+...........................                                              [100%]
+99 passed in 8.08s
 ```
 
 Generate locally (streams token by token through the continuous-batching engine):
@@ -152,7 +153,9 @@ its cache engine.
 
 A sequence's uncomputed tokens are always `tokens[num_computed:]`. A new request has its whole
 prompt uncomputed (minus prefix-cache hits), a running one has exactly one token, and a preempted
-one has prompt + output again. Prefill, decode and recompute are one code path.
+one has prompt + output again. Prefill, decode and recompute are one code path. With
+`--chunked-prefill`, a sequence may take only part of its uncomputed tokens in a step, and produces
+output after the last part.
 
 ## Design decisions and trade-offs
 
@@ -164,6 +167,12 @@ one has prompt + output again. Prefill, decode and recompute are one code path.
   only causes the next preemption (thrashing).
 - **FCFS admission that does not skip ahead.** If the head of the queue does not fit, nothing
   behind it is admitted. Skipping ahead raises throughput a little and starves long prompts.
+- **Chunked prefill: decodes first, blocks up front.** Each running decode gets its one token;
+  prefill takes what is left of `max_num_batched_tokens`. Blocks for the whole prompt are
+  reserved at admission, so a half-done prefill cannot run out of memory (at the price of holding
+  blocks before they are filled). The budget must be at least `max_num_seqs`.
+- **`n` counts against `max_num_seqs`.** Slots for the forks are reserved when the parent is
+  admitted, and `n > max_num_seqs` is rejected.
 - **The last prompt token is always recomputed.** Its logits are needed to sample the first
   output token. As a side effect, prefix-cache hits are only ever *full, read-only* blocks, so
   prefix sharing never needs copy-on-write; only `n > 1` forks do.
@@ -243,6 +252,22 @@ query heads) halves the cache again: 2048 bytes per token.
 
 **2.18x faster**, with greedy outputs byte-identical with and without the cache.
 
+### Chunked prefill
+
+`tinyserve bench chunked`: 8 requests are decoding when 4 prompts of 200 characters arrive (greedy,
+prefix caching off). It counts tokens and steps, not seconds, so it does not depend on machine load.
+The "gap" is the number of tokens in the forward pass a running request waits on for its next token.
+
+| prefill | longest gap between decode tokens (tokens in one step) | total steps | steps until every long prompt has a token |
+|---|---|---|---|
+| unchunked, budget 512 | 410 | 65 | 2 |
+| chunked, budget 64 | 64 | 78 | 15 |
+| chunked, budget 32 | 32 | 99 | 36 |
+
+Greedy outputs were identical in all three. Chunking **caps the stall** at the budget, and pays for
+it with more forward passes and a later first token for the long prompts. Tokens per step is a
+proxy for step latency, not a measurement of it: a token's cost also grows with its context length.
+
 ### Speculative decoding
 
 Target: 0.76M parameters, 4 layers (validation loss 1.53 nats/char). Draft: 0.055M parameters,
@@ -279,8 +304,12 @@ show the cost condition it depends on.
   GPU, where batching amortises weight reads and Python overhead plays the part of kernel launches,
   but the magnitudes differ.
 - One engine thread and no tensor or pipeline parallelism; prefill and decode share the GIL.
-- No chunked prefill: a prompt is prefilled in one step, so `max_num_batched_tokens` must be at
-  least `max_model_len`.
+- Chunked prefill is off by default; without it a prompt is prefilled in one step and
+  `max_num_batched_tokens` must be at least `max_model_len`. Chunked and unchunked outputs match
+  in the tests, but float32 rounding can differ with chunk shape, so a near-tie could in theory
+  resolve differently.
+- A disconnect is noticed on the next write (streaming) or by polling the socket (non-streaming,
+  where a client that only half-closes its side counts as gone).
 - Speculative decoding runs on a single sequence with contiguous caches; it is not wired into the
   continuous-batching engine.
 - Char-level tokenizer and a 0.76M-parameter model: the text is Shakespeare-flavoured, not
@@ -289,7 +318,6 @@ show the cost condition it depends on.
 
 ## Roadmap
 
-- [ ] Chunked prefill (mix prompt chunks into decode steps to cap per-step latency).
 - [ ] Speculative decoding inside the batched engine (per-sequence k, paged rollback).
 - [ ] Swap-based preemption with a CPU block pool, and a cost model that picks swap vs recompute.
 - [ ] `logprobs`, `echo`, and `/v1/chat/completions`.

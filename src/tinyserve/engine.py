@@ -36,6 +36,7 @@ class EngineConfig:
     enable_prefix_caching: bool = True
     policy: str = "continuous"             # "continuous" | "static"
     attn: str = "gather"                   # "gather" | "paged"
+    enable_chunked_prefill: bool = False   # split prompts across steps
 
 
 @dataclass
@@ -90,16 +91,21 @@ class LLMEngine:
         if self.max_model_len > model.cfg.max_seq_len:
             raise ValueError("max_model_len exceeds the model's max_seq_len")
         # Without chunked prefill a preempted sequence must be re-prefilled in
-        # one step, so the budget must fit the longest possible sequence, and
-        # the pool must hold at least one - otherwise the engine can deadlock.
-        if c.max_num_batched_tokens < self.max_model_len:
+        # one step, so the budget must fit the longest possible sequence. With
+        # it, the budget only has to give every running decode its token. Either
+        # way the pool must hold one sequence - otherwise the engine can deadlock.
+        if c.enable_chunked_prefill:
+            if c.max_num_batched_tokens < c.max_num_seqs:
+                raise ValueError("max_num_batched_tokens must be >= max_num_seqs")
+        elif c.max_num_batched_tokens < self.max_model_len:
             raise ValueError("max_num_batched_tokens must be >= max_model_len")
         if c.num_blocks * c.block_size < self.max_model_len:
             raise ValueError("KV pool smaller than one max-length sequence")
         self.bm = BlockManager(c.num_blocks, c.block_size, c.enable_prefix_caching)
         self.pool = PagedKVPool(model.cfg, c.num_blocks, c.block_size, model.dtype)
         self.scheduler = Scheduler(
-            SchedulerConfig(c.max_num_seqs, c.max_num_batched_tokens, c.policy), self.bm)
+            SchedulerConfig(c.max_num_seqs, c.max_num_batched_tokens, c.policy,
+                            c.enable_chunked_prefill), self.bm)
         self.clock = clock
         self.stats = EngineStats()
         self._requests: dict[str, _Request] = {}
@@ -116,12 +122,14 @@ class LLMEngine:
         if len(ids) >= self.max_model_len:
             raise ValueError(f"prompt of {len(ids)} tokens does not fit max_model_len "
                              f"{self.max_model_len}")
+        if params.n > self.config.max_num_seqs:
+            raise ValueError(f"n={params.n} exceeds max_num_seqs {self.config.max_num_seqs}")
         rid = request_id or f"req-{next(self._req_ids)}"
         if rid in self._requests:
             raise ValueError(f"duplicate request id {rid}")
         arrival = self.clock() if arrival_time is None else arrival_time
         seq = Sequence(next(self._seq_ids), rid, 0, ids, len(ids),
-                       make_rng(params.seed, 0), arrival)
+                       make_rng(params.seed, 0), arrival, pending_forks=params.n - 1)
         self._requests[rid] = _Request(rid, params, len(ids), [seq])
         self.scheduler.add(seq)
         return rid
@@ -168,10 +176,11 @@ class LLMEngine:
         self.stats.cow_copies += len(batch.copies)
 
         seqs = batch.seqs
-        n_new = [s.num_uncomputed for s in seqs]
+        n_new = batch.n_new
         starts = [s.num_computed for s in seqs]
         tokens = np.fromiter(itertools.chain.from_iterable(
-            s.tokens[s.num_computed:] for s in seqs), dtype=np.int64, count=sum(n_new))
+            s.tokens[s.num_computed:s.num_computed + n] for s, n in zip(seqs, n_new)),
+            dtype=np.int64, count=sum(n_new))
         kv = PagedBatch(self.pool, [self.bm.block_table(s.seq_id) for s in seqs],
                         starts, n_new, self.config.attn)
         logits_idx = np.cumsum(n_new) - 1
@@ -179,6 +188,7 @@ class LLMEngine:
 
         st = self.stats
         st.steps += 1
+        st.cached_prompt_tokens += batch.cached
         st.max_running = max(st.max_running, len(self.scheduler.running))
         st.block_usage.append(self.bm.alloc.num_used / self.bm.alloc.num_blocks)
         now = self.clock()
@@ -187,12 +197,12 @@ class LLMEngine:
             if n > 1 or seq.num_computed < seq.prompt_len:
                 # a prefill (or recompute); count only real prompt work
                 st.prefill_tokens += n
-                if seq.num_preemptions == 0:
-                    st.cached_prompt_tokens += seq.num_computed
             else:
                 st.decode_tokens += n
-            seq.num_computed = len(seq.tokens)
+            seq.num_computed += n
             self.bm.mark_computed(seq.seq_id, seq.tokens, seq.num_computed)
+            if seq.num_uncomputed:
+                continue        # mid-prefill: nothing to sample yet
             req = self._requests[seq.request_id]
             group = [seq]
             if req.params.n > 1 and not req.forked:
@@ -206,6 +216,7 @@ class LLMEngine:
         """Parallel sampling: n-1 children share the parent's prompt blocks.
         Only the partial last block is ever copied (on first divergent write)."""
         req.forked = True
+        parent.pending_forks = 0
         kids = []
         for i in range(1, req.params.n):
             child = Sequence(next(self._seq_ids), req.request_id, i, list(parent.tokens),

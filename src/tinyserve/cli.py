@@ -47,7 +47,9 @@ def cmd_serve(a) -> None:
     from .server import Server
     model, tok = load_pretrained(a.model)
     eng = LLMEngine(model, tok, EngineConfig(num_blocks=a.num_blocks, block_size=a.block_size,
-                                             max_num_seqs=a.max_num_seqs))
+                                             max_num_seqs=a.max_num_seqs,
+                                             max_num_batched_tokens=a.max_batched_tokens,
+                                             enable_chunked_prefill=a.chunked_prefill))
     srv = Server(eng, a.host, a.port)
     print(f"tinyserve listening on http://{a.host}:{srv.port}  (POST /v1/completions)",
           flush=True)
@@ -95,11 +97,14 @@ def main(argv=None) -> None:
     s.add_argument("--num-blocks", type=int, default=512)
     s.add_argument("--block-size", type=int, default=16)
     s.add_argument("--max-num-seqs", type=int, default=32)
+    s.add_argument("--max-batched-tokens", type=int, default=512, help="token budget per step")
+    s.add_argument("--chunked-prefill", action="store_true",
+                   help="split long prompts across steps under the token budget")
     s.set_defaults(fn=cmd_serve)
 
     b = sub.add_parser("bench", help="run benchmarks")
     b.add_argument("which", nargs="?", default="all",
-                   choices=["all", "batching", "memory", "prefix", "spec"])
+                   choices=["all", "batching", "memory", "prefix", "chunked", "spec"])
     b.add_argument("--json", default=None, help="also write results to this file")
     b.set_defaults(fn=cmd_bench)
 

@@ -3,6 +3,7 @@
     tinyserve bench batching   static vs continuous batching on an arrival trace
     tinyserve bench memory     KV waste: contiguous reservation vs paged blocks
     tinyserve bench prefix     prefix caching on requests sharing a system prompt
+    tinyserve bench chunked    stall caused by long prompts, in tokens (deterministic)
     tinyserve bench spec       speculative decoding acceptance and speedup
 
 Timing method for the batching benchmark: arrivals follow a seeded Poisson
@@ -265,8 +266,68 @@ def bench_spec(ks=(1, 2, 4, 6), max_tokens=160, n_prompts=6, seed=0) -> dict:
     return out
 
 
+def bench_chunked(budgets=(None, 64, 32), n_short=8, n_long=4, long_len=200,
+                  max_tokens=64, warmup=8, seed=0) -> dict:
+    """Short requests are decoding when long prompts arrive. Counts tokens, not
+    seconds, so it is identical on every run: the "gap" is the number of tokens
+    forwarded in the step a running request waits on for its next token."""
+    model, tok = load_pretrained("target")
+    text = DATA_PATH.read_text(encoding="utf-8")
+    rng = np.random.default_rng(seed)
+
+    def slices(n, length):
+        return [text[s:s + length] for s in rng.integers(0, len(text) - length, n)]
+
+    short, long = slices(n_short, 16), slices(n_long, long_len)
+    out, want = {"runs": []}, None
+    for budget in budgets:
+        eng = LLMEngine(model, tok, EngineConfig(
+            num_blocks=1024, max_num_seqs=16, enable_prefix_caching=False,
+            enable_chunked_prefill=budget is not None,
+            max_num_batched_tokens=budget or 512))
+        sizes, forward = [], model.forward
+
+        def counting(tokens, *args):
+            sizes.append(len(tokens))
+            return forward(tokens, *args)
+
+        model.forward = counting
+        try:
+            params = SamplingParams(max_tokens=max_tokens, temperature=0.0)
+            rids = [eng.add_request(p, params) for p in short]
+            for _ in range(warmup):
+                eng.step()
+            arrived = len(sizes)
+            late = [eng.add_request(p, params) for p in long]
+            first, gaps = {}, []
+            while eng.has_unfinished():
+                for o in eng.step():
+                    if o.request_id in late:
+                        first.setdefault(o.request_id, len(sizes) - arrived)
+                    else:
+                        gaps.append(sizes[-1])
+        finally:
+            del model.forward
+        texts = [eng.result(r)[0].text for r in rids + late]
+        want = want or texts
+        out["runs"].append({
+            "budget": budget, "longest_gap_tokens": max(gaps), "steps": len(sizes),
+            "long_first_token_steps": max(first.values()), "outputs_identical": texts == want})
+
+    print(f"\n## Chunked prefill ({n_long} prompts of {long_len} tokens arrive while "
+          f"{n_short} requests decode)\n")
+    print("| prefill | longest gap between decode tokens (tokens in one step) | total steps | "
+          "steps until every long prompt has a token | outputs identical |")
+    print("|---|---|---|---|---|")
+    for r in out["runs"]:
+        name = f"chunked, budget {r['budget']}" if r["budget"] else "unchunked, budget 512"
+        print(f"| {name} | {r['longest_gap_tokens']} | {r['steps']} | "
+              f"{r['long_first_token_steps']} | {r['outputs_identical']} |")
+    return out
+
+
 BENCHES = {"batching": bench_batching, "memory": bench_memory,
-           "prefix": bench_prefix, "spec": bench_spec}
+           "prefix": bench_prefix, "chunked": bench_chunked, "spec": bench_spec}
 
 
 def main(which: str = "all", json_out: str | None = None) -> dict:

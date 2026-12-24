@@ -18,7 +18,7 @@ Every step this scheduler:
    than swapping KV to CPU) is vLLM's default for short sequences: there is no
    CPU tier here, and a prefill is cheap compared to idling the batch.
 2. If nothing was preempted, admits WAITING sequences FCFS while their prefill
-   fits in the remaining token budget (``max_num_batched_tokens``), the seq
+   (with chunked prefill: at least its first chunk) fits in the remaining token budget (``max_num_batched_tokens``), the seq
    cap, and the free blocks. Skipping admission after a preemption avoids
    thrashing: admitting new work into a pool that just ran dry would only
    cause the next preemption.
@@ -27,6 +27,13 @@ A sequence's uncomputed tokens are ``tokens[num_computed:]``. A fresh request
 has its whole prompt uncomputed (minus any prefix-cache hit), a running
 sequence has exactly one, and a preempted one has prompt+output again - so
 prefill, decode and recompute are the same code path.
+
+Chunked prefill (Sarathi-Serve): normally a prefill is indivisible, so one long
+prompt makes a huge step and every running decode waits for it. With
+``chunked_prefill`` a sequence may be RUNNING with several uncomputed tokens and
+takes only what the budget has left after each running decode got its one token.
+It produces no output until the last chunk. Blocks for the whole prompt are
+reserved at admission, so a prefill in progress never runs out of memory.
 """
 
 from __future__ import annotations
@@ -59,6 +66,7 @@ class Sequence:
     num_preemptions: int = 0
     emitted_chars: int = 0      # streaming cursor into the output text
     first_token_time: float | None = None
+    pending_forks: int = 0      # n-1 siblings not yet forked; they need slots too
 
     @property
     def output_tokens(self) -> list[int]:
@@ -78,6 +86,7 @@ class SchedulerConfig:
     max_num_seqs: int = 32
     max_num_batched_tokens: int = 512
     policy: str = "continuous"   # or "static"
+    chunked_prefill: bool = False
 
     def __post_init__(self):
         if self.policy not in ("continuous", "static"):
@@ -87,12 +96,14 @@ class SchedulerConfig:
 @dataclass
 class ScheduledBatch:
     seqs: list[Sequence] = field(default_factory=list)
+    n_new: list[int] = field(default_factory=list)   # tokens each seq computes now
+    cached: int = 0     # prompt tokens served by the prefix cache to new requests
     copies: list[tuple[int, int]] = field(default_factory=list)   # COW (src, dst)
     preempted: list[Sequence] = field(default_factory=list)
 
     @property
     def num_tokens(self) -> int:
-        return sum(s.num_uncomputed for s in self.seqs)
+        return sum(self.n_new)
 
     def __bool__(self) -> bool:
         return bool(self.seqs)
@@ -146,7 +157,11 @@ class Scheduler:
         still_running: list[Sequence] = []
         while queue:
             seq = queue.pop(0)
-            if seq.num_uncomputed > budget:
+            n = seq.num_uncomputed
+            if cfg.chunked_prefill and n > 1:
+                # leave one token of budget for every decode still to come
+                n = min(n, budget - sum(s.num_uncomputed == 1 for s in queue))
+            if not 0 < n <= budget:
                 still_running.append(seq)   # keeps its blocks, runs next step
                 continue
             while not self.bm.can_append(seq.seq_id, len(seq.tokens)):
@@ -159,8 +174,9 @@ class Scheduler:
                 out.copies += self.bm.ensure_capacity(seq.seq_id, len(seq.tokens),
                                                       seq.num_computed)
                 out.seqs.append(seq)
+                out.n_new.append(n)
                 still_running.append(seq)
-                budget -= seq.num_uncomputed
+                budget -= n
         self.running = sorted(still_running, key=Sequence.priority)
 
         # ---- 2. admit new work -------------------------------------------
@@ -168,16 +184,24 @@ class Scheduler:
             return out
         if cfg.policy == "static" and self.running:
             return out   # static batching: wait for the whole batch to drain
-        while self.waiting and len(self.running) < cfg.max_num_seqs:
+        slots = sum(1 + s.pending_forks for s in self.running)
+        while self.waiting:
             seq = self.waiting[0]
+            if slots + 1 + seq.pending_forks > cfg.max_num_seqs:
+                break
             hits, _ = self.bm.plan_prefix(seq.tokens)
             n_new = len(seq.tokens) - len(hits) * self.bm.block_size
-            if n_new > budget or not self.bm.can_allocate(seq.tokens):
+            n = min(n_new, budget) if cfg.chunked_prefill else n_new
+            if not 0 < n <= budget or not self.bm.can_allocate(seq.tokens):
                 break   # FCFS: do not let a later, smaller request jump the queue
             seq.num_computed = self.bm.allocate(seq.seq_id, seq.tokens)
             self.waiting.popleft()
             seq.status = SeqStatus.RUNNING
             self.running.append(seq)
+            slots += 1 + seq.pending_forks
             out.seqs.append(seq)
-            budget -= seq.num_uncomputed
+            out.n_new.append(n)
+            if seq.num_preemptions == 0:
+                out.cached += seq.num_computed
+            budget -= n
         return out
